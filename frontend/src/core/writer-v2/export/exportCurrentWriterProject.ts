@@ -1,3 +1,4 @@
+import {useToastStore} from '@/core/toast/store';
 import type { EngineeringData } from '@/core/engineering-workspace/projectCodec';
 import type { NtsJoin } from '@/core/pipe-join/ntsJoin';
 import type { SchematicPage } from '@/core/schematic/schematicProjectCodec';
@@ -77,6 +78,10 @@ export async function exportCurrentWriterProject(
     }
   }
 
+  // Optional Canvas V3 snapshot. The ordinary Writer/OCR pack path is unchanged.
+  const engineeringV3 = input.originalPdfBytes?.length
+    ? await import('@/core/engineering-v3/sharedProject').then(m=>m.captureEngineeringProject(documentFingerprint)).catch(()=>undefined)
+    : undefined;
   const packInput: ExportPdfHubProjectInput = {
     originalPdfBytes: input.originalPdfBytes,
     documentFingerprint,
@@ -87,6 +92,7 @@ export async function exportCurrentWriterProject(
     ...(input.cadPathEdits?.length ? { cadPathEdits: input.cadPathEdits } : {}),
     ...(input.schematicPages?.length ? { schematicPages: input.schematicPages } : {}),
     ...(input.engineering ? { engineering: input.engineering } : {}),
+    ...(engineeringV3 ? { engineeringV3 } : {}),
     ...(input.ntsJoins?.length ? { ntsJoins: input.ntsJoins } : {}),
   };
 
@@ -96,6 +102,7 @@ export async function exportCurrentWriterProject(
     ? await runPackProjectZipViaWorker(packInput, input.workerClient)
     : await exportPdfHubWriterProject(packInput);
 
+  for(const message of result.compatibilityWarnings??[])useToastStore.getState().addToast({type:'info',title:'Project saved with a Canvas V3 note',message,duration:9000});
   return result.bytes;
 }
 

@@ -1,3 +1,4 @@
+import {useToastStore} from '@/core/toast/store';
 import { restoreEngineeringProject, useEngineeringStore } from '@/core/engineering-workspace/store';
 import { restoreNtsJoins, useNtsJoinStore } from '@/core/pipe-join/ntsJoinStore';
 import { restoreSchematicProject, useSchematicProject } from '@/core/schematic/schematicProjectStore';
@@ -164,6 +165,7 @@ interface ProtectedProject {
   readonly assets: readonly WriterAssetRecordV2[];
   readonly ocrProject: ImportPdfHubProjectResult['ocrProject'];
   readonly engineeringProject?: ImportPdfHubProjectResult['engineeringProject'];
+  readonly engineeringV3?: ImportPdfHubProjectResult['engineeringV3'];
 }
 
 interface RegisteredStage {
@@ -607,6 +609,13 @@ export async function commitStagedWriterProjectImport(
       publish();
     }
 
+    if(project.engineeringV3&&mode==='pdfOverlay'){
+      // Publish optional engineering data only after successful ordinary project publication.
+      // A failure in this optional subsystem must not undo the opened PDF/Writer/OCR document.
+      try{const {installEngineeringProject}=await import('@/core/engineering-v3/sharedProject');
+        if(useSessionStore.getState().documentKey===fingerprint)installEngineeringProject(project.engineeringV3,fingerprint);
+      }catch(error){useToastStore.getState().addToast({type:'info',title:'Canvas V3 recovery note',message:String(error),duration:9000});}
+    }
     return {
       originalPdfBytes: new Uint8Array(project.originalPdfBytes),
       documentFingerprint: fingerprint,
@@ -882,6 +891,7 @@ async function reconcileImportedProject(
     assets: imported.assets.map(cloneAsset),
     ocrProject: imported.ocrProject,
     engineeringProject: engineering ? structuredClone(engineering) : undefined,
+    engineeringV3: imported.engineeringV3 ? structuredClone(imported.engineeringV3) : undefined,
   });
 }
 

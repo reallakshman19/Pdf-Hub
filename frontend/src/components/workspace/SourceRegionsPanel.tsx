@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { PdfRendererAdapter } from '@/adapters/pdf-renderer/PdfRendererAdapter';
 import { portGuidedSourceCadPreview, readGuidedSourceCadPreview } from '@/adapters/pdf-renderer/openSourceCadPreview';
@@ -21,6 +21,8 @@ import { openCompletedSourceRegionOcr } from '@/core/ocr/sourceRegionOcrRequest'
 import { OCR_AREA_CLEANUP_CHOICES } from '@/core/ocr/ocrAreaProcessing';
 import { isOcrRegionImageCleanup } from '@/core/ocr/ocrRegionModel';
 import { SAMPLE_DRAWING_REGION, SAMPLE_SCAN_REGION } from '@/core/engineering-workspace/sourceRegionSampleDefinition';
+
+const EngineeringV3Workspace=lazy(()=>import('../engineering-v3/EngineeringV3Workspace'));
 
 const labels: Record<string, string> = { unknown: 'Not specified', nts: 'Not to scale (NTS)', scaled: 'Scaled (not calibrated)',
   'paired-outlines': 'Paired outlines', 'hidden-line': 'Hidden line', drafting: 'Drafting marks' };
@@ -72,6 +74,7 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
   const [mtoRegion,setMtoRegion]=useState<SourceRegion>();
   const [ocrReview,setOcrReview]=useState<{region:SourceRegion;frame:Frame}>();
   const [batchReview,setBatchReview]=useState(false);
+  const [v3Region,setV3Region]=useState<{region:SourceRegion;frame:Frame}>();
   const [preview, setPreview] = useState<{source:SourceScenePreview; ntsRegion?:SourceRegion}>();
   const capture = useRef<{pointer: number; start: Point} | null>(null);
   const previewRequest = useRef<AbortController | null>(null);
@@ -80,6 +83,7 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
   if(seenOcrSource.pdf!==pdf || seenOcrSource.visible!==visible) {
     setSeenOcrSource({pdf,visible});
     setOcrReview(undefined);
+    setV3Region(undefined);
   }
   if(seenEntry!==entry) {
     // A new entry returns to the selector, not a previous mode's review.
@@ -90,6 +94,7 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
     setOcrReview(undefined);
     setMtoRegion(undefined);
     setBatchReview(false);
+    setV3Region(undefined);
   }
   const {annotations,pageCalibrations,data}=useEngineeringInputs();
   const stale = !!pdf && engineeringDataStale(captureDocumentMutationOwner().session.workingBytes);
@@ -104,7 +109,7 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
   const ntsIssue = selected ? guidedNtsIssue(selected) : null;
   const explicitConversion=portOptions?.mode==='pipe' || portOptions?.editableCanvasObjects===true;
   // Guided NTS is sheet evidence, not generated pipe lengths or a guessed 3D model.
-  const blockNtsPort=portOptions?.mode==='pipe' && selected?.scale==='nts';
+  const pipeV3=portOptions?.mode==='pipe';
   const canRun=Boolean(selected) && !previewing && !drawing;
   const putRegionInMode=(next:SourceRegionMode)=>{
     onModeChange(next);
@@ -243,6 +248,14 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
       }
     }
   }
+  function openV3Page(){
+    if(!current)return;
+    stopDrawing();
+    const rect={x:0,y:0,width:current.width,height:current.height};
+    const region:SourceRegion={id:'v3-page-'+pageNumber,pageNumber,name:'Whole page '+pageNumber,rect,view:draft?.view??'unknown',scale:draft?.scale??'unknown',lines:draft?.lines??'unknown'};
+    setV3Region({region,frame:current});
+  }
+  if(v3Region && current===v3Region.frame && visible) return <Suspense fallback={<p role="status">Loading Engineering V3…</p>}><EngineeringV3Workspace key={JSON.stringify([current.owner.session.activeRevisionId,v3Region.region.id,v3Region.region.rect])} document={current.doc} page={current.page} owner={current.owner} region={v3Region.region} reference={current.image} onBack={()=>setV3Region(undefined)}/></Suspense>;
   if (batchReview && pdf) {
     return <SourceRegionBatchReview pdf={pdf} regions={data.regions??[]} onBack={()=>setBatchReview(false)}/>;
   }
@@ -366,7 +379,7 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
             }}>
             <option value="linked">Source-linked CAD Shapes</option>
             <option value="editable">Editable CAD Shapes</option>
-            <option value="pipe">Pipe Runs</option>
+            <option value="pipe">Pipe Runs · Engineering V3</option>
           </select></label>
           {portOptions?.selectedLayer && <button className={button} type="button" disabled={previewing}
             onClick={()=>onPortOptionsChange({...portOptions,selectedLayer:undefined})}>
@@ -389,8 +402,9 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
               onClick={()=>{if(selected)void run(selected,'preview');}}>
               Preview CAD Shapes
             </button>
-            <button className={button} type="button" disabled={previewing || drawing || !selected || Boolean(blockNtsPort)}
-              onClick={()=>{if(selected)void run(selected,'port');}}>Port selection/region</button>
+            <button className={button} type="button" disabled={previewing || drawing || !selected}
+              onClick={()=>{if(selected&&current&&pipeV3){stopDrawing();setV3Region({region:selected,frame:current});}else if(selected)void run(selected,'port');}}>Port selection/region</button>
+            {pipeV3&&selected&&selected.scale!=='nts'&&<button className={button} type="button" disabled={previewing||drawing} onClick={()=>void run(selected,'port')}>Existing Pipe Runs</button>}
             <button className={button} type="button" disabled={previewing || drawing || !selected || Boolean(ntsIssue)}
               onClick={()=>{if(selected && !ntsIssue)void run(selected,'nts');}}>Preview NTS Pipe Runs</button>
             {savedSelection && isScaledPlanRegion(savedSelection) && <button className={button} type="button" disabled={previewing || drawing || stale}
@@ -399,7 +413,6 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
                 stopDrawing();setError('');setPlanRegion(savedSelection);
               }}>{savedSelection.calibration?'Open calibrated plan':'Calibrate scaled plan'}</button>}
             {ntsIssue && selected && !isScaledPlanRegion(selected) && <span className="self-center">{ntsIssue}</span>}
-            {blockNtsPort && <span className="self-center">Use Preview NTS Pipe Runs for sheet evidence. Port this region as CAD Shapes to load its paths in Canvas.</span>}
           </>}
         </>}
         {mode===id && id==='mto' && <>
@@ -451,6 +464,11 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
           </div>
         </>}
       </div>)}
+      <div className="my-2 flex items-center gap-2 border rounded p-2 text-xs">
+        <button type="button" className={button+' font-semibold'} disabled={!canRun} onClick={()=>{if(selected&&current){stopDrawing();setV3Region({region:selected,frame:current});}}}>Engineering V3</button>
+        <button className={button} type="button" disabled={!current||previewing||drawing} onClick={openV3Page}>Engineering V3 · whole page</button>
+        <span>Reconstruct a selected region or the entire source page.</span>
+      </div>
       {drawing && <div className="mb-2 flex items-center gap-2 text-xs">
         <p role="status">Drag a box on the source page. Press Escape to stop drawing.</p>
         <button className={button} type="button" onClick={stopDrawing}>Cancel rectangle</button>
