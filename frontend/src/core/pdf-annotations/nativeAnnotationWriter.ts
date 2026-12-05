@@ -1,6 +1,7 @@
 import { FREE_TEXT_FONTS, freeTextFace } from '@/core/annotations/freeTextTypography';
 import { normalizeCalloutTextRuns } from '@/core/annotations/calloutTextRuns';
 import type { PdfAnnotation, Point2D } from '@/core/annotations/types';
+import { readAppearanceOpacity, readFillColor, readStrokeColor, readStrokeWidth } from '@/core/annotations/readers';
 import { primaryCalloutLeader } from '@/core/annotations/callout-geometry';
 import { restoreNativeCalloutDecoration } from '@/core/annotations/nativeInteropFidelity';
 import { getAnnotationPagePoints } from '@/core/annotations/pointsSpace';
@@ -15,7 +16,7 @@ import {
   attachNativeMarkupAppearance,
   attachNativeStampAppearance,
 } from './nativeMarkupAppearance';
-import { editNativeRichText, UnsupportedNativeRichTextEdit } from './nativeRichTextEdit';
+import { editNativeRichText, formatNativeRichText, UnsupportedNativeRichTextEdit } from './nativeRichTextEdit';
 import { attachNativeFreeTextAppearance } from './nativeFreeTextAppearance';
 import { rewriteNativeCalloutLeader } from './nativeCalloutLeaderAppearance';
 import { calloutBodyRect, enclosingCalloutRect, type PdfRect } from './freeTextGeometry';
@@ -205,9 +206,9 @@ export async function writeNativePdfAnnotations(
   for (;;) {
     try {
       const result = await writeNativePdfAnnotationsStrict(baseBytes, candidate, options);
-      return deferred.length ? { ...result, deferredNativeEdits: deferred } : result;
+      return deferred.length ? { ...result, deferredNativeEdits: [...deferred, ...(result.deferredNativeEdits ?? [])] } : result;
     } catch (error) {
-      if (!(error instanceof UnsupportedNativeAppearanceEdit) || deferred.length >= 32) throw error;
+      if (!(error instanceof UnsupportedNativeAppearanceEdit) || deferred.length >= annotations.length) throw error;
       const blocked = error.annotation;
       const ref = blocked.data.nativeSourceRef;
       if (!ref || blocked.data.nativeCopySource || blocked.data.nativeIdentityAmbiguous
@@ -245,6 +246,7 @@ async function writeNativePdfAnnotationsStrict(
   let annotationCount = 0;
   let replyCount = 0;
   let modified = false;
+  const deferredNativeEdits: DeferredNativeAnnotationEdit[] = [];
   let sourceRevisionPromise: Promise<string> | null = null;
   const exactSourceRevision = () => {
     sourceRevisionPromise ??= FileAdapter.hashBytes(
@@ -267,7 +269,7 @@ async function writeNativePdfAnnotationsStrict(
   // source name is page-scoped; identical names on other pages are unrelated.
   const copies = annotations.filter((annotation) => annotation.data.nativeCopySource);
   const sourceRead = options.replaceManagedAnnotations || copies.length
-    || annotations.some((item) => item.id.startsWith('native:p') || item.data.nativeInterop?.richText || item.type === 'stamp'
+    || annotations.some((item) => item.data.nativeSourceRef || item.id.startsWith('native:p') || item.data.nativeInterop?.richText || item.type === 'stamp'
       || item.type === 'comment' || item.type === 'sticky-note' || markupOrMask(item.type) || item.data.review)
     ? source.scan ?? await readNativePdfAnnotations(source.bytes) : null;
   const sourceModels = sourceRead?.annotations ?? [];
@@ -541,11 +543,27 @@ async function writeNativePdfAnnotationsStrict(
       const stateGraph = collectReviewStateGraph(annots, nativeName, lib, sourceRef);
       const replies = annotation.data.review?.replies ?? [];
       const deletedReplyIds = new Set(annotation.data.nativeDeletedReplyIds ?? []);
-      assertNativeRichTextRootMutationSupported(
-        existingRoot,
-        annotation,
-        lib,
-      );
+      // Recover a known appearance-only failure before removing the original
+      // annotation family. The identity and issued user-history checks above
+      // still apply; unsupported or ambiguous identities are not guessed.
+      const retainUnsupported = (error: unknown): boolean => {
+        if (!(error instanceof UnsupportedNativeAppearanceEdit)
+          || !options.preserveUnsupportedNativeEdits || !options.replaceManagedAnnotations
+          || !options.nativeDeletionAuthorization || !existingRoot || !sourceModel || !sourceRef
+          || annotation.data.nativeCopySource || sourceModel.data.nativeIdentityAmbiguous
+          || annotation.data.nativeSourceRef !== sourceRef
+          || (sourceModel.data.nativeOriginalName ?? sourceModel.id) !== nativeName) return false;
+        deferredNativeEdits.push({ annotationId: annotation.id, pageNumber, type: annotation.type, reason: error.message });
+        annotationCount += 1;
+        replyCount += sourceModel.data.review?.replies.length ?? 0;
+        return true;
+      };
+      try {
+        assertNativeRichTextRootMutationSupported(existingRoot, annotation, lib);
+      } catch (error) {
+        if (retainUnsupported(error)) continue;
+        throw error;
+      }
       assertNativeRichTextReplyMutationsSupported(
         replyGraph,
         replies,
@@ -553,19 +571,13 @@ async function writeNativePdfAnnotationsStrict(
         deletedReplyIds,
       );
       const representedReplyIds = new Set(replies.map((reply) => reply.id));
-      modified = true;
-      removeManagedAnnotationFamily(
-        annots,
-        nativeName,
-        replyGraph,
-        representedReplyIds,
-        lib,
-        sourceRef,
-        deletedReplyIds,
+      const removeOriginal = () => removeManagedAnnotationFamily(
+        annots, nativeName, replyGraph, representedReplyIds, lib, sourceRef, deletedReplyIds,
       );
 
       let rootRef: PDFRef;
       if (copyOrigin) {
+        removeOriginal();
         const adjustedCopy = copyWithNativeOrientation(doc, page, annotation, copyOrigin);
         const textChanged = annotation.data.text !== copyOrigin.model.data.text
           || annotation.data.content !== copyOrigin.model.data.content;
@@ -625,10 +637,17 @@ async function writeNativePdfAnnotationsStrict(
           rootRef = await registerNativeAnnotation(doc, page, copyForWrite, copiedDict, lib, copyOrigin.model);
         }
       } else {
-        rootRef = await registerNativeAnnotation(doc, page, annotation, existingRoot, lib, sourceModel, {
-          text: verifiedSourceTextEdit, geometry: Boolean(options.nativeDeletionAuthorization),
-        });
+        try {
+          rootRef = await registerNativeAnnotation(doc, page, annotation, existingRoot, lib, sourceModel, {
+            text: verifiedSourceTextEdit, geometry: Boolean(options.nativeDeletionAuthorization),
+          });
+        } catch (error) {
+          if (retainUnsupported(error)) continue;
+          throw error;
+        }
+        removeOriginal();
       }
+      modified = true;
       // A reader-created default status is not a native review transition.
       // Keep original root state entries when its review status is unchanged;
       // stale root state must not contradict an explicit status change.
@@ -755,6 +774,7 @@ async function writeNativePdfAnnotationsStrict(
     pageCount: doc.getPageCount(),
     annotationCount,
     replyCount,
+    ...(deferredNativeEdits.length ? { deferredNativeEdits } : {}),
   };
 }
 
@@ -2029,7 +2049,7 @@ function attachCreatedLineAppearance(doc: PDFDocument, dict: PDFDict, annotation
   const style = annotation.data.borderStyle ?? 'solid'; const width = annotation.data.borderWidth ?? 2;
   const opacity = annotation.data.opacity ?? 1; const color = annotation.data.borderColor;
   const validCap = (cap: unknown) => cap === undefined || ['none', 'arrow', 'circle', 'square'].includes(String(cap));
-  if (!['solid', 'dashed', 'dotted'].includes(style) || !Number.isFinite(width) || width <= 0
+  if (!['solid', 'dashed', 'dotted'].includes(style) || !Number.isFinite(width) || width < 0
     || !Number.isFinite(opacity) || opacity < 0 || opacity > 1 || !validCap(annotation.data.lineStartCap) || !validCap(annotation.data.lineEndCap)
     || (color !== undefined && !/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(color))) {
     throw new Error('Cannot safely render this line: unsupported color, border, opacity or ending.');
@@ -2050,8 +2070,8 @@ function attachCreatedLineAppearance(doc: PDFDocument, dict: PDFDict, annotation
   const commands = ['q', '/GS0 gs', `${rgb} RG`, `${rgb} rg`, `${f(width)} w`, '1 J', '1 j'];
   if (style === 'dashed') commands.push('[3 2] 0 d');
   if (style === 'dotted') commands.push('[1 1] 0 d');
-  commands.push(`${local(line[0], line[1])} m`, `${local(line[2], line[3])} l`, 'S', '[] 0 d');
-  for (let i = 0; i < 2; i += 1) {
+  commands.push(`${local(line[0], line[1])} m`, `${local(line[2], line[3])} l`, width > 0 ? 'S' : 'n', '[] 0 d');
+  for (let i = 0; width > 0 && i < 2; i += 1) {
     const ending = endings[i]; if (ending === 'None') continue;
     const x = line[i * 2]; const y = line[i * 2 + 1]; const sign = i === 0 ? 1 : -1;
     if (ending === 'ClosedArrow') {
@@ -2700,19 +2720,12 @@ async function registerNativeAnnotation(
     sourceDict = unrotatedFreeTextSource(doc, sourceDict, lib);
   }
   const geometry = toPdfGeometry(annotation, page);
-  const stroke = readColor(annotation.data.borderColor, annotation.type === 'shape-polygon' ? readColor('#3b82f6', DEFAULT_STROKE)
-    : annotation.type === 'ink' ? { r: 0, g: 0, b: 0 }
-      : annotation.type === 'line' || annotation.type === 'arrow' ? readColor('#111827', DEFAULT_STROKE) : DEFAULT_STROKE);
-  const fill = annotation.data.backgroundColor === 'transparent' ? undefined : readColor(annotation.data.backgroundColor, DEFAULT_FILL);
-  const opacity =
-    annotation.type === 'redaction' ? 1
-      : typeof annotation.data.opacity === 'number'
-        ? clamp(annotation.data.opacity, 0, 1)
-        : annotation.type === 'highlight' ? 0.35 : 1;
-  const borderWidth =
-    typeof annotation.data.borderWidth === 'number'
-      ? Math.max(0, annotation.data.borderWidth)
-      : ['shape-polygon', 'ink', 'line', 'arrow'].includes(annotation.type) ? 2 : 1;
+  const stroke = readColor(readStrokeColor(annotation), DEFAULT_STROKE);
+  const effectiveFill = sourceDict && annotation.data.backgroundColor === undefined && !sourceDict.get(lib.PDFName.of('IC'))
+    ? 'transparent' : readFillColor(annotation, 'transparent');
+  const fill = effectiveFill === 'transparent' ? undefined : readColor(effectiveFill, DEFAULT_FILL);
+  const opacity = annotation.type === 'redaction' ? 1 : clamp(readAppearanceOpacity(annotation), 0, 1);
+  const borderWidth = Math.max(0, readStrokeWidth(annotation));
 
   const contents = annotationText(annotation);
   const author =
@@ -2735,7 +2748,7 @@ async function registerNativeAnnotation(
     : JSON.stringify(annotation.data[field]) === JSON.stringify(sourceModel?.data[field]);
   const calloutFormattingChanged = annotation.type === 'callout' && sourceModel?.type === 'callout'
     && !sourceModel.data.nativeAppearanceImported && !sourceModel.data.nativeInterop?.richText
-    && !sameModel('calloutTextRuns');
+    && ['calloutTextRuns', 'arrowHead', 'leaders'].some(field => !sameModel(field));
   const leaderGeometryFields = ['rect', 'anchor', 'knee', 'leaderStyle'];
   const bodyScale = sourceBody && {
     x: (geometry.rect[2] - geometry.rect[0]) / (sourceBody[2] - sourceBody[0]),
@@ -2866,6 +2879,22 @@ async function registerNativeAnnotation(
       'shelfStyle', 'shelfLength', 'leaders'].every((field) => field === 'text' || sameModel(field)),
   );
   const unchangedRichText = sourceLayoutUnchanged && sourceModel?.data.text === annotation.data.text;
+  const typographyFields = ['fontSize', 'fontFamily', 'fontWeight', 'fontStyle', 'textColor', 'textAlign'];
+  const changedTypography = typographyFields.filter(field => !sameModel(field));
+  const translatedRichBox = Boolean(annotation.type === 'textbox' && sourceModel?.type === 'textbox'
+    && verifiedSourceEdit?.geometry && sourceBody && bodyScale
+    && nearlyEqual(bodyScale.x, 1, 1e-6) && nearlyEqual(bodyScale.y, 1, 1e-6)
+    && !sameModel('rect') && !annotation.data.rotation && !sourceModel.data.rotation
+    && !sourceDict?.get(lib.PDFName.of('CL')) && !sourceDict?.get(lib.PDFName.of('Rotate')));
+  // Text and typography can be edited together. For a translated text box
+  // the graphic underlay retains the original dimensions and local origin.
+  const richContentAndTypography = Boolean(isUserEdited && sourceModel && sourceDict && hasNativeRichText(sourceDict, lib)
+    && (annotation.type === 'textbox' || annotation.type === 'callout') && annotation.type === sourceModel.type
+    && !annotation.data.nativeCopySource && annotation.data.nativeSourceRef === sourceModel.data.nativeSourceRef
+    && (changedTypography.length || !sameModel('text'))
+    && ((rectMatchesSource && sameModel('rect')) || translatedRichBox)
+    && [...nativeEditableFields, 'locked', 'content', 'nativeOrientationAdjustment', 'shelfStyle', 'shelfLength', 'leaders']
+      .every(field => typographyFields.includes(field) || field === 'text' || (field === 'rect' && translatedRichBox) || sameModel(field)));
   const textProof = annotation.data.nativeEditProvenance;
   const textOnlyFromSource = Boolean(
     isUserEdited && sourceLayoutUnchanged && !unchangedRichText && sourceModel
@@ -2919,7 +2948,7 @@ async function registerNativeAnnotation(
       return normal;
     } : undefined;
     if (!await rewriteNativeCalloutLeader(doc, sourceDict, dict, editedLeader, sourceBody as PdfRect, geometry.rect, lib, repaint)) {
-      throw new Error(`Cannot safely edit native callout on page ${annotation.pageNumber} (${annotation.id}): the original leader could not be isolated.`);
+      throw new UnsupportedNativeAppearanceEdit(annotation, `Cannot safely edit native callout on page ${annotation.pageNumber} (${annotation.id}): the original leader could not be isolated.`);
     }
   }
   const boxType = annotation.type === 'shape-rect' || annotation.type === 'shape-ellipse';
@@ -3023,6 +3052,50 @@ async function registerNativeAnnotation(
     && !dict.get(lib.PDFName.of('AP')) && annotation.data.nativeStampAppearanceKind !== 'generated') {
     throw new UnsupportedNativeAppearanceEdit(annotation, 'Cannot safely replace an imported custom stamp appearance after changing its contents or style.');
   }
+  // Reuse the existing simple drawing generators. For existing APs compare
+  // the actual complete normal form against a reconstruction of the original;
+  // a vendor/custom appearance is never replaced just because the type matches.
+  const drawingGenerator = annotation.type === 'line' || annotation.type === 'arrow' ? attachCreatedLineAppearance
+    : annotation.type === 'ink' ? attachCreatedInkAppearance
+      : annotation.type === 'shape-polygon' ? attachCreatedPolygonAppearance : undefined;
+  const drawingStyleFields = ['borderColor', 'backgroundColor', 'borderWidth', 'borderStyle', 'opacity', 'lineStartCap', 'lineEndCap'];
+  const drawingStyleOnly = Boolean(sourceDict && sourceModel && drawingGenerator && !annotation.data.nativeCopySource
+    && annotation.type === sourceModel.type && sameModel('rect')
+    && drawingStyleFields.some(field => !sameModel(field))
+    && [...nativeEditableFields, 'points', 'paths', 'coordinateSpace', 'rotation', 'locked', 'content']
+      .every(field => drawingStyleFields.includes(field) || sameModel(field))
+    && !['RD', 'BE', 'Measure', 'CO', 'LL', 'LLE', 'LLO', 'Cap', 'CP', 'Rotate', 'MK', 'AS', 'OC']
+      .some(key => sourceDict.get(lib.PDFName.of(key)))
+    && !((sourceDict.lookupMaybe(lib.PDFName.of('F'), lib.PDFNumber)?.asNumber() ?? 0) & 16)
+    && (!sourceDict.get(lib.PDFName.of('IT')) || sourceDict.lookupMaybe(lib.PDFName.of('IT'), lib.PDFName)?.decodeText() === 'LineArrow'));
+  if (drawingStyleOnly && sourceDict && sourceModel && drawingGenerator) {
+    const originalAP = sourceDict.get(lib.PDFName.of('AP'));
+    let regenerable = !originalAP;
+    if (originalAP) {
+      try {
+        const reconstructed = doc.context.obj({}) as PDFDict;
+        for (const key of sourceDict.keys()) reconstructed.set(key, sourceDict.get(key)!);
+        reconstructed.delete(lib.PDFName.of('AP'));
+        drawingGenerator(doc, reconstructed, sourceModel, lib);
+        const fingerprint = async (root: PDFDict) => {
+          const ap = root.get(lib.PDFName.of('AP'));
+          if (!ap) return null;
+          const basis = doc.context.obj({ Subtype: 'Stamp', Rect: [0, 0, 1, 1], AP: ap }) as PDFDict;
+          return fingerprintStampAppearance(doc, basis, lib);
+        };
+        const before = await fingerprint(sourceDict);
+        regenerable = Boolean(before && before === await fingerprint(reconstructed));
+      } catch { regenerable = false; }
+    }
+    if (regenerable) {
+      try {
+        dict.delete(lib.PDFName.of('AP'));
+        drawingGenerator(doc, dict, annotation, lib);
+      } catch (error) {
+        throw new UnsupportedNativeAppearanceEdit(annotation, error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
   if (sourceDict?.get(lib.PDFName.of('AP')) && !dict.get(lib.PDFName.of('AP'))
     && !regenerateBox && ['shape-rect', 'shape-ellipse', 'shape-polygon', 'shape-cloud', 'line', 'arrow', 'ink'].includes(annotation.type)) {
     throw new UnsupportedNativeAppearanceEdit(annotation, 'Cannot safely replace this imported annotation appearance after changing its geometry or style.');
@@ -3034,7 +3107,11 @@ async function registerNativeAnnotation(
       throw new Error('Cannot safely edit native rich text: the original text is unavailable.');
     }
     try {
-      const updatedRichText = editNativeRichText(originalRichText, originalContents, contents);
+      const editedRichText = originalContents === contents
+        ? originalRichText : editNativeRichText(originalRichText, originalContents, contents);
+      const updatedRichText = richContentAndTypography && changedTypography.length
+        ? formatNativeRichText(editedRichText, contents, Object.fromEntries(changedTypography.map(field => [field, annotation.data[field]])))
+        : editedRichText;
       dict.set(lib.PDFName.of('RC'), pdfText(lib, updatedRichText));
     } catch (error) {
       if (error instanceof UnsupportedNativeRichTextEdit) {
@@ -3044,7 +3121,12 @@ async function registerNativeAnnotation(
     }
   }
   // Range formatting can change the paint with identical /Contents and /DA.
-  if (calloutFormattingChanged) dict.delete(lib.PDFName.of('AP'));
+  const generatedFreeTextStyleChanged = Boolean(sourceModel && sourceDict
+    && (annotation.type === 'textbox' || annotation.type === 'callout') && sourceModel.type === annotation.type
+    && !sourceModel.data.nativeAppearanceImported && !sourceModel.data.nativeInterop?.richText
+    && ['fontSize', 'fontFamily', 'fontWeight', 'fontStyle', 'textColor', 'textAlign', 'backgroundColor', 'borderColor', 'borderWidth', 'opacity']
+      .some(field => !sameModel(field)));
+  if (calloutFormattingChanged || richContentAndTypography || generatedFreeTextStyleChanged) dict.delete(lib.PDFName.of('AP'));
   if ((annotation.type === 'textbox' || annotation.type === 'callout')
     && !dict.get(lib.PDFName.of('AP'))
     && (!sourceDict
@@ -3052,9 +3134,9 @@ async function registerNativeAnnotation(
       || Boolean(annotation.data.rotation)
       || !appearanceFieldsEquivalent(sourceDict, dict, ROOT_APPEARANCE_KEYS, lib))) {
     const sourceHasAppearance = Boolean(sourceDict?.get(lib.PDFName.of('AP')));
-    const onlyTextChanged = !calloutFormattingChanged && sourceDict && sourceHasAppearance
+    const onlyTextChanged = !calloutFormattingChanged && !generatedFreeTextStyleChanged && sourceDict && sourceHasAppearance
       && appearanceFieldsEquivalent(sourceDict, dict, ROOT_APPEARANCE_KEYS.filter((key) => key !== 'Contents'), lib);
-    if (sourceHasAppearance && !onlyTextChanged && hasNativeRichText(sourceDict, lib)) {
+    if (sourceHasAppearance && !onlyTextChanged && !richContentAndTypography && hasNativeRichText(sourceDict, lib)) {
       throw new UnsupportedNativeAppearanceEdit(annotation, 'Cannot safely edit native appearance: its geometry or style changed together with the rich text.');
     }
     if (annotation.type === 'callout' && !textOnlyFromSource) {
@@ -3076,7 +3158,13 @@ async function registerNativeAnnotation(
           autoSize: sourceModel.data.autoSize,
         } }
       : annotation;
-    await attachNativeFreeTextAppearance(doc, dict, paintAnnotation, appearanceRect, stroke, fill, opacity, borderWidth, lib, onlyTextChanged ? sourceDict! : undefined);
+    try {
+      await attachNativeFreeTextAppearance(doc, dict, paintAnnotation, appearanceRect, stroke, fill, opacity, borderWidth, lib,
+        (onlyTextChanged || richContentAndTypography) && sourceHasAppearance ? sourceDict! : undefined);
+    } catch (error) {
+      if (sourceHasAppearance && (richContentAndTypography || onlyTextChanged)) throw new UnsupportedNativeAppearanceEdit(annotation, error instanceof Error ? error.message : String(error));
+      throw error;
+    }
   }
   if (markupOrMask(annotation.type)) {
     const nativeQuads = annotation.type === 'redaction'
@@ -3088,7 +3176,11 @@ async function registerNativeAnnotation(
       // Source point order does not prove text direction: even a convex paired
       // quadrilateral may start at the bottom edge. Also preserve viewer
       // authority for an existing visual mask with no appearance.
-      if (!appearanceFieldsEquivalent(sourceDict!, dict, ROOT_APPEARANCE_KEYS.filter((key) => key !== 'Contents'), lib)
+      const styleOnly = annotation.type !== 'redaction' && supportsMarkupAppearanceQuads(nativeQuads)
+        && sourceModel?.type === annotation.type && sameModel('rect')
+        && sameModel('textMarkupQuads') && ['backgroundColor', 'borderColor', 'opacity'].some(field => !sameModel(field))
+        && appearanceFieldsEquivalent(sourceDict!, dict, ROOT_APPEARANCE_KEYS.filter(key => !['C', 'CA', 'Contents'].includes(key)), lib);
+      if (!styleOnly && !appearanceFieldsEquivalent(sourceDict!, dict, ROOT_APPEARANCE_KEYS.filter((key) => key !== 'Contents'), lib)
         && !isPureAppearanceRectTransform(sourceDict!, dict, lib, true, true)) {
         throw new Error('Cannot safely change imported markup without a native appearance.');
       }
@@ -3388,8 +3480,8 @@ function addSubtypeFields(
     case 'shape-cloud':
     case 'redaction':
       colorField('C', annotation.data.borderColor, annotation.type === 'redaction' ? { r: 0, g: 0, b: 0 } : stroke);
-      if (annotation.type !== 'shape-rect' || (annotation.data.backgroundColor !== 'transparent'
-        && (sourceDict || annotation.data.backgroundColor !== undefined))) {
+      if (annotation.type === 'redaction' || (annotation.data.backgroundColor !== 'transparent'
+        && (annotation.type === 'shape-cloud' || sourceDict || annotation.data.backgroundColor !== undefined))) {
         colorField('IC', annotation.data.backgroundColor, annotation.type === 'redaction' ? { r: 0, g: 0, b: 0 } : (fill ?? DEFAULT_FILL));
       }
       applyAnnotationBorderFields(
