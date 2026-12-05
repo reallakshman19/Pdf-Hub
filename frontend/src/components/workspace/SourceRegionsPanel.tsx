@@ -16,12 +16,9 @@ import {
   type SourceRegion, type SourceRegionRect,
 } from '@/core/engineering-workspace/sourceRegions';
 import { resolveRegionProfile, suggestRegionProfile, type RegionProfileSuggestion } from '@/core/engineering-v3/regionProfile';
-import { profileForRegion } from '@/core/engineering-v3/contracts';
 import { acquireRegion } from '@/core/engineering-v3/acquisition';
 import { dispatchRegionBatch } from '@/core/engineering-v3/regionDispatcher';
-import { createEditSession, dispatchEngineering } from '@/core/engineering-v3/editing';
-import { collectLegacyCadMigration } from '@/core/engineering-v3/legacyCadMigration';
-import { editsForCadPreview } from '@/core/cad-modeling/cadProjectEditsStore';
+import { recoverNativeSourceScope } from '@/core/engineering-v3/sourceNativeSession';
 import { extractSymbolTemplate } from '@/core/engineering-v3/symbolTemplates';
 import { engineeringSessions } from '@/core/engineering-v3/sharedProject';
 import { loadProject, persistProject, restoreSessions } from '@/core/engineering-v3/projectPersistence';
@@ -197,7 +194,8 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
   const resolvedDraft = selected ? resolveRegionProfile(selected) : draft?.recognition ? resolveRegionProfile({ ...draft, rect: draft.rect ?? { x: 0, y: 0, width: 10, height: 10 } }) : undefined;
   const activePurpose: RegionPurpose = draft?.recognition?.purpose ?? resolvedDraft?.purpose ?? 'unknown';
   const ntsIssue = selected ? guidedNtsIssue(selected) : null;
-  const explicitConversion=portOptions?.mode==='pipe' || portOptions?.editableCanvasObjects===true;
+  const versionThreePipe=portOptions?.mode==='pipe'&&portOptions.pipeOutput!=='annotations';
+  const explicitConversion=portOptions?.mode==='pipe'?portOptions.pipeOutput==='annotations':portOptions?.editableCanvasObjects===true;
   const visibleMultiSelectedIds = multiSelectedIds.filter(id => allSavedRegions.some(r => r.id === id));
   const canRun=Boolean(selected) && !previewing && !drawing;
 
@@ -477,6 +475,19 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
     stopDrawing();setPreviewing(true);setError('');setNotice('');
     try {
       const currentRevision=()=>!ctl.signal.aborted && isDocumentMutationOwnerCurrent(current.owner);
+      if(action==='port'&&versionThreePipe){
+        const previous=region.recognition;
+        const purpose=previous?.purpose==='mixed'||previous?.purpose==='schematic'||region.view==='schematic'?(previous?.purpose==='mixed'?'mixed':'schematic'):'piping';
+        const layers=portOptions?.selectedLayer?[portOptions.selectedLayer]:previous?.advanced?.layers;
+        const engineeringRegion:SourceRegion={...region,recognition:{...previous,purpose,
+          ...(layers?{advanced:{...previous?.advanced,layers}}:{})}};
+        if(!currentRevision())return;
+        const saved=saveSourceRegion(current.owner,engineeringRegion);
+        setDraft(saved);
+        setV3Region({region:saved,frame:current,autoRun:true});
+        useCadModelingStore.getState().setVectorRoiStatus('Opening Pipe Runs in Canvas V3. No annotations were added.');
+        return;
+      }
       if(action==='port' && portOptions && explicitConversion) {
         const [{portPdfPageVectorsToAnnotations},{commitVectorPort},{resolvePageDisplayCalibration}]=await Promise.all([
           import('@/adapters/pdf-renderer/pdfVectorToCanvasService'),
@@ -523,37 +534,10 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
         if(!currentRevision())return;
         const documentId=current.owner.session.documentKey??region.id;
         const revision=current.owner.session.activeRevisionId??documentId;
-        const key=JSON.stringify([revision,region.id,region.rect]);
-        const sessions=engineeringSessions(documentId);
-        let maySeed=true;
-        let migrationNote='';
-        if(!sessions.has(key)&&typeof indexedDB!=='undefined'){
-          try{
-            const saved=await loadProject(documentId);
-            if(!currentRevision())return;
-            if(saved)restoreSessions(saved,sessions);
-          }catch{
-            if(!currentRevision())return;
-            maySeed=false;
-            migrationNote=' Local recovery could not be checked; existing CAD was not imported automatically.';
-          }
-        }
-        if(maySeed&&!sessions.has(key)){
-          const resolved=resolveRegionProfile(region);
-          const source={input:{documentId,revision,region},paths:[],text:[],ocr:[],raster:[],notes:['Source not acquired']};
-          const engineeringProfile=resolved.engineeringProfile??{...profileForRegion(region),purpose:resolved.purpose};
-          const empty=createEditSession({acquired:source,profile:engineeringProfile,routes:[],remainingPathIds:[],notes:[]},undefined,{...resolved,engineeringProfile});
-          const legacy=editsForCadPreview(current.owner);
-          const migrated=legacy.length?await collectLegacyCadMigration(result.scene,legacy,[],ctl.signal):undefined;
-          if(!currentRevision())return;
-          if(migrated?.edits.length&&!sessions.has(key)){
-            const imported=dispatchEngineering(empty,{type:'native-transaction',commands:migrated.edits.map(after=>({id:after.pathId,after}))});
-            // Initial migration is part of the opened source state, not an edit
-            // to undo. A saved V3 session wins even when it has no CAD entities.
-            sessions.set(key,{...imported,past:[],future:[]});
-            migrationNote=` Restored ${migrated.edits.length} matching CAD edits into V3.`;
-          }
-        }
+        const recovered=await recoverNativeSourceScope(result,region,ctl.signal);
+        if(!currentRevision())return;
+        const migrationNote=recovered.restored?` Restored ${recovered.restored} matching CAD edits into V3.`
+          :recovered.localRecoveryUnavailable?' Local recovery could not be checked; existing CAD was not imported automatically.':'';
         const saved=saveSourceRegion(current.owner,region);
         setDraft(saved);
         const cameraId=JSON.stringify([documentId,revision,saved.id,saved.rect,layer]);
@@ -893,15 +877,17 @@ export function SourceRegionsPanel({ pdf, initialPage, sampleTour=false, visible
         hidden={mode!==id} className={mode===id?'mb-2 flex flex-wrap items-center gap-2 rounded border p-2 text-xs':''}>
         {mode===id && id==='canvas' && <>
           <label>Canvas output <select className={field} disabled={previewing}
-            value={portOptions?.mode==='pipe'?'pipe':portOptions?.editableCanvasObjects?'editable':'linked'}
+            value={portOptions?.mode==='pipe'?(versionThreePipe?'pipe':'pipeAnnotations'):portOptions?.editableCanvasObjects?'editable':'linked'}
             onChange={event=>{
               const output=event.target.value;
               onPortOptionsChange({includeTextLabels:false,attachBranchLabels:false,...portOptions,
-                mode:output==='pipe'?'pipe':'cad',editableCanvasObjects:output==='editable'});
+                mode:output==='pipe'||output==='pipeAnnotations'?'pipe':'cad',editableCanvasObjects:output==='editable',
+                pipeOutput:output==='pipeAnnotations'?'annotations':'engineering'});
             }}>
             <option value="linked">Source-linked CAD Shapes</option>
             <option value="editable">Editable CAD Shapes</option>
             <option value="pipe">Pipe Runs · Engineering V3</option>
+            <option value="pipeAnnotations">Place pipe runs as PDF annotations</option>
           </select></label>
           {portOptions?.selectedLayer && <button className={button} type="button" disabled={previewing}
             onClick={()=>onPortOptionsChange({...portOptions,selectedLayer:undefined})}>
