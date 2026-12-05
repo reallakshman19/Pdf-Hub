@@ -91,6 +91,14 @@ export interface CurvePiece {
   layer?:string; strokeWidth:number; style:string;
   paint:CadHarvestedPath['paintingOp']; closed:boolean; clipped:boolean; dashed:boolean; 
 }
+/** Allow only subpixel source-path quantization at a printed junction's edge.
+ * This is not the general endpoint join tolerance, and it never moves the ink. */
+export const sourceDotEndpointRadius=(radius:number):number=>radius+Math.min(.02,radius*.02);
+export interface SchematicJunctionWitness {
+  sourcePathId:string;
+  point:Point2D;
+  radius:number;
+}
 export interface Route {
   id:string;
   kind:'centerline'|'paired-boundary'|'thick-stroke'|'filled-outline'|'raster-stroke';
@@ -100,6 +108,8 @@ export interface Route {
   graphicalWidthPt?:number;
   graphicalEndWidthsPt?:readonly [number,number];
   schematicKind?:'process'|'signal'|'unknown';
+  /** Auto-inferred unlayered process route: only witnessed ends may join. */
+  schematicJunctions?:readonly [SchematicJunctionWitness|null,SchematicJunctionWitness|null];
   componentHint?:'reducer'|'valve'|'flange';
   layer?:string;
   /** Engineering OD/length are intentionally not derived from graphical widths. */
